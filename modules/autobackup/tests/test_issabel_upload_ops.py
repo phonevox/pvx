@@ -1,6 +1,6 @@
 import datetime
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import issabel_upload_ops as ops
 
@@ -33,6 +33,48 @@ class ComponentsTest(unittest.TestCase):
             components = ops._components()
         self.assertIn("int_ixcsoft", components)
         self.assertIn("int_sgp", components)
+
+
+class UnimplementedComponentsTest(unittest.TestCase):
+    # achado ao vivo (0.1.20): central sem Call Center CE/Asternic/FOP2 -- o helper
+    # recusa o --components inteiro em vez de pular o que não implementa.
+    def _isfile_after(self, runs_needed):
+        calls = {"n": 0}
+
+        def fake_run(*a, **kw):
+            calls["n"] += 1
+            if calls["n"] < runs_needed:
+                return _run_result(returncode=1, stderr="Error: unimplemented components: callcenter_db,asternic_db")
+            return _run_result()
+
+        def fake_isfile(path):
+            return path == "/usr/bin/issabel-helper" or (path.startswith(ops.BACKUP_DIR) and calls["n"] >= runs_needed)
+
+        return fake_run, fake_isfile
+
+    def test_retries_without_the_components_the_box_does_not_implement(self):
+        fake_run, fake_isfile = self._isfile_after(2)
+        logger = MagicMock()
+        with patch("issabel_upload_ops.os.path.isfile", side_effect=fake_isfile), \
+             patch("issabel_upload_ops.backup_filename", return_value="issabelbackup-x-06.tar"), \
+             patch("issabel_upload_ops.subprocess.run", side_effect=fake_run) as mock_run:
+            path = ops.generate_config_backup(logger=logger)
+        self.assertEqual(path, f"{ops.BACKUP_DIR}/issabelbackup-x-06.tar")
+        self.assertEqual(mock_run.call_count, 2)
+        second = mock_run.call_args.args[0]
+        components = second[second.index("--components") + 1].split(",")
+        self.assertNotIn("callcenter_db", components)
+        self.assertNotIn("asternic_db", components)
+        self.assertIn("as_db", components)
+        self.assertIn("callcenter_db", logger.warning.call_args.args[0])
+
+    def test_other_failures_still_raise_without_retrying(self):
+        with patch("issabel_upload_ops.os.path.isfile", side_effect=lambda p: p == "/usr/bin/issabel-helper"), \
+             patch("issabel_upload_ops.subprocess.run", return_value=_run_result(returncode=1, stderr="disco cheio")) as mock_run:
+            with self.assertRaises(ops.IssabelUploadError) as ctx:
+                ops.generate_config_backup()
+        self.assertEqual(mock_run.call_count, 1)
+        self.assertIn("disco cheio", str(ctx.exception))
 
 
 class GenerateConfigBackupTest(unittest.TestCase):
