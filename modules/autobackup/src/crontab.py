@@ -1,10 +1,14 @@
 import subprocess
 
-MARKER = "# gerenciado pelo pvx autobackup -- não editar à mão, use `pvx autobackup relogin`"
+MARKER = "# gerenciado pelo pvx autobackup -- não editar à mão, use `pvx autobackup token`"
 # módulo renomeado de uoe pra autobackup -- centrais já em produção têm esse
 # marcador antigo na cron; sem reconhecê-lo, relogin/remove nunca acham a
 # entrada existente e duplicam. Nunca escrito de novo, só reconhecido.
-_LEGACY_MARKERS = ("# gerenciado pelo pvx uoe -- não editar à mão, use `pvx uoe relogin`",)
+_LEGACY_MARKERS = (
+    "# gerenciado pelo pvx uoe -- não editar à mão, use `pvx uoe relogin`",
+    # antes do UOE novo (token de central): o comando de troca era o relogin
+    "# gerenciado pelo pvx autobackup -- não editar à mão, use `pvx autobackup relogin`",
+)
 
 # qualquer linha de cron com uma dessas palavras E que não seja a managed entry é
 # candidata a "legacy backup routine" -- nunca removida sozinha, só listada (ver
@@ -70,3 +74,18 @@ def find_legacy_candidates(lines):
         if any(keyword in lowered for keyword in _BACKUP_KEYWORDS):
             candidates.append(stripped)
     return candidates
+
+
+def legacy_uoe_schedule(lines):
+    """
+    (minuto, hora) da linha que já envia pro UOE (gerenciada ou não), pra reaproveitar
+    o horário na migração. None se não há uma, ou se o horário não é um minuto/hora fixos.
+    """
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "/v1/upload" not in stripped:
+            continue
+        fields = stripped.split()
+        if len(fields) >= 6 and fields[0].isdigit() and fields[1].isdigit():
+            return fields[0], fields[1]
+    return None
