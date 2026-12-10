@@ -1,5 +1,6 @@
 import datetime
 import os
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -25,6 +26,11 @@ _EXTRAS_MARKER = "/usr/share/issabel/privileged/pvx-backupengine-extras"
 
 # janela de gravações do issabel.sh original -- últimos 3 dias.
 _RECORDINGS_DAYS = (1, 2, 3)
+
+
+# achado ao vivo: central sem Call Center CE/Asternic/FOP2 -- o helper recusa o
+# --components inteiro em vez de pular o que não implementa.
+_UNIMPLEMENTED_RE = re.compile(r"unimplemented components:\s*([\w,]+)", re.IGNORECASE)
 
 
 class IssabelUploadError(Exception):
@@ -67,18 +73,29 @@ def generate_config_backup(logger=None):
     # sucesso -- mesmo comportamento já corrigido em backup_ops.export_backup
     # (módulo issabel), nunca portado de volta pra cá. Exit code não é
     # autoritativo -- o arquivo no disco é quem decide se deu certo.
-    result = subprocess.run(
-        ["issabel-helper", "backupengine", "--backup", "--backupfile", filename,
-         "--tmpdir", BACKUP_DIR, "--components", _components()],
-        capture_output=True, text=True,
-    )
     path = os.path.join(BACKUP_DIR, filename)
-    detail = (result.stderr or result.stdout or "").strip()
-    if not os.path.isfile(path):
-        if not detail:
-            detail = f"issabel-helper saiu com código {result.returncode}, sem mensagem em stdout/stderr"
-        raise IssabelUploadError(f"issabel-helper rodou mas o arquivo de backup não foi gerado: {detail}")
+    remaining = _components().split(",")
+    dropped = []
+    while True:
+        result = subprocess.run(
+            ["issabel-helper", "backupengine", "--backup", "--backupfile", filename,
+             "--tmpdir", BACKUP_DIR, "--components", ",".join(remaining)],
+            capture_output=True, text=True,
+        )
+        detail = (result.stderr or result.stdout or "").strip()
+        if os.path.isfile(path):
+            break
+        match = _UNIMPLEMENTED_RE.search(detail)
+        unimplemented = [c for c in match.group(1).split(",") if c in remaining] if match else []
+        if not unimplemented:
+            if not detail:
+                detail = f"issabel-helper saiu com código {result.returncode}, sem mensagem em stdout/stderr"
+            raise IssabelUploadError(f"issabel-helper rodou mas o arquivo de backup não foi gerado: {detail}")
+        dropped.extend(unimplemented)
+        remaining = [c for c in remaining if c not in unimplemented]
 
+    if dropped and logger:
+        logger.warning(f"componentes não suportados nesta central, ignorados: {', '.join(dropped)}")
     if result.returncode != 0 and detail and logger:
         logger.warning(f"issabel-helper reportou avisos durante o backup de configuração: {detail}")
     return path
