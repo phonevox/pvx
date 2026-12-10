@@ -5,36 +5,39 @@ Vocabulário de domínio do projeto -- glossário, não spec de implementação.
 ## Language
 
 **UOE (Upload-Only Endpoint)**:
-Serviço HTTP interno da Phonevox (`uoe.interno.falevox.com.br`) que guarda os backups enviados pelo `pbackup`. Acessível direto da central do cliente (confirmado -- não é só rede interna da Phonevox).
+Serviço HTTP interno da Phonevox (`https://uoe.interno.falevox.com.br`) que guarda os backups enviados pelo `pbackup`. Acessível direto da central do cliente só em `POST /v1/upload` e `POST /v1/provision/centrals`; o resto (painel e rotas de admin) só abre de IPs liberados. Sempre `https`: o `http` redireciona, e o curl do pbackup não segue redirect de POST.
 _Avoid_: upload-only-api, UOA
 
-**Superadmin**:
-A conta `root` embutida do UOE, usada uma vez por central pra registrar o client user daquela central. Credencial nunca persiste em lugar nenhum -- o técnico fornece a senha na hora, sempre.
-_Avoid_: admin, root user
+**Central (conta de central)**:
+Conta de serviço do UOE pra uma central específica, escopada ao próprio `root_path`. Tem um token `uoe_svc_...` que não expira e não é derrubado por login nenhum; só serve pra enviar backup. É criada no painel do UOE (contas > centrais) ou pela própria central com a chave de provisionamento. Revogar e apagar é sempre no painel.
+_Avoid_: client user, usuário da central
 
-**Client user**:
-Conta do UOE criada pra uma central específica (`register`), escopada ao próprio `root_path`. Username e senha nunca persistem na central -- só o token atual dele.
-_Avoid_: cliente, tenant
+**Chave de provisionamento**:
+Token `uoe_prv_...` criado no painel do UOE (contas > chaves) que só sabe criar centrais. O técnico fornece na hora, no `setup`; nunca persiste na central. Central que já existe dá erro e nada muda nela -- uma chave vazada não derruba nenhuma central.
+_Avoid_: senha do root, conta generator
 
 **Token**:
-JWT emitido pelo UOE no login, amarrado a um client user. Logar de novo (por qualquer um) invalida o token anterior na hora -- o UOE guarda exatamente um token ativo por usuário.
+O token da central (`uoe_svc_...`), na linha de cron. Trocar o token (gerar um novo no painel) não depende de senha: o técnico cola o novo com `pvx autobackup token`.
 _Avoid_: JWT, access token
 
-**Relogin**:
-Ação que reautentica um client user (senha fornecida na hora, nunca guardada) pra obter um token novo e atualizá-lo onde ele é usado (a linha de cron).
-_Avoid_: amend-token, token refresh
+**Troca de token**:
+`pvx autobackup token`: grava o token novo da central na linha de cron, mantendo horário, script e opções (e passando o endereço pra `https`). `relogin` continua como alias escondido, porque o marcador antigo da cron citava ele.
+_Avoid_: relogin, amend-token, token refresh
+
+**Conta de usuário antiga**:
+Antes das centrais, cada central usava uma conta de pessoa do UOE (`register` com a senha do root, depois login), com um JWT que caía a cada login. Essas contas são convertidas em central no painel do UOE e a central recebe o token novo com `pvx autobackup token`.
 
 **root_path**:
-Escopo de armazenamento do client user dentro do UOE -- string livre, definida no registro. `clientes/<idcliente>-<idcontrato>-<empresa>` é a convenção usual pra cliente externo, não uma regra do UOE (ex.: instalação numa máquina interna da Phonevox usa outra coisa).
+Escopo de armazenamento da central dentro do UOE -- string livre, definida na criação. `clientes/<idcliente>-<idcontrato>-<empresa>` é a convenção usual pra cliente externo, não uma regra do UOE (ex.: instalação numa máquina interna da Phonevox usa outra coisa). O nome da central sugerido pelo `setup` é o último pedaço dele.
 
 **pbackup**:
 CLI da Phonevox (abstração sobre rclone) instalado em cada central -- o processo que de fato envia arquivos pra um remote (remote do rclone, ou via `--token`, um endpoint HTTP do UOE).
 
 **Backup script**:
-Script que o pbackup roda a partir da cron -- um dos dois presets mantidos pela Phonevox (`issabel.sh` pra config/gravações do Issabel, `magnus.sh` pro MagnusBilling) ou um comando totalmente customizado fornecido pelo técnico. No comando customizado, o técnico escreve `{TOKEN}` literal onde o token deve entrar -- é isso que o `relogin` substitui depois.
+Script que o pbackup roda a partir da cron -- um dos dois presets mantidos pela Phonevox (`issabel.sh` pra config/gravações do Issabel, `magnus.sh` pro MagnusBilling) ou um comando totalmente customizado fornecido pelo técnico. No comando customizado, o técnico escreve `{TOKEN}` literal onde o token deve entrar -- é isso que o `token` substitui depois.
 
 **Managed cron entry**:
-A linha de cron que o próprio pvx criou e mantém pra uma central, identificada por um comentário-marcador fixo (não por conteúdo/fuzzy match) -- é o que permite `install`/`relogin` acharem e atualizarem a linha certa de forma determinística.
+A linha de cron que o próprio pvx criou e mantém pra uma central, identificada por um comentário-marcador fixo (não por conteúdo/fuzzy match) -- é o que permite `setup`/`token` acharem e atualizarem a linha certa de forma determinística. Na migração, o `setup` reaproveita o horário da linha que já mandava pro UOE.
 _Avoid_: entrada de cron do pvx
 
 **Legacy backup routine**:

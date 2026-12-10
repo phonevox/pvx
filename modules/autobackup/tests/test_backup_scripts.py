@@ -12,7 +12,7 @@ class BuildCommandTest(unittest.TestCase):
         self.assertEqual(
             result,
             "pvx autobackup issabel-upload "
-            "--upload-url http://uoe.interno.falevox.com.br/v1/upload --token eyJhbGc",
+            "--upload-url https://uoe.interno.falevox.com.br/v1/upload --token eyJhbGc",
         )
 
     def test_issabel_command_with_recordings(self):
@@ -20,14 +20,14 @@ class BuildCommandTest(unittest.TestCase):
         self.assertEqual(
             result,
             "pvx autobackup issabel-upload "
-            "--upload-url http://uoe.interno.falevox.com.br/v1/upload --token eyJhbGc --recordings",
+            "--upload-url https://uoe.interno.falevox.com.br/v1/upload --token eyJhbGc --recordings",
         )
 
     def test_magnus_command(self):
         result = backup_scripts.build_command("magnus", token="eyJhbGc", pbackup_root="/opt/pbackup")
         self.assertEqual(
             result,
-            "bash /opt/pbackup/scripts/magnus.sh -t http://uoe.interno.falevox.com.br/v1/upload:/ --token eyJhbGc",
+            "bash /opt/pbackup/scripts/magnus.sh -t https://uoe.interno.falevox.com.br/v1/upload:/ --token eyJhbGc",
         )
 
     def test_magnus_pvx_command(self):
@@ -41,7 +41,7 @@ class BuildCommandTest(unittest.TestCase):
         self.assertEqual(
             result,
             "pvx autobackup magnus-upload "
-            "--upload-url http://uoe.interno.falevox.com.br/v1/upload --token eyJhbGc",
+            "--upload-url https://uoe.interno.falevox.com.br/v1/upload --token eyJhbGc",
         )
 
     def test_magnus_pvx_command_with_split(self):
@@ -52,7 +52,7 @@ class BuildCommandTest(unittest.TestCase):
         self.assertEqual(
             result,
             "pvx autobackup magnus-upload "
-            "--upload-url http://uoe.interno.falevox.com.br/v1/upload --token eyJhbGc --split",
+            "--upload-url https://uoe.interno.falevox.com.br/v1/upload --token eyJhbGc --split",
         )
 
     def test_custom_command_substitutes_the_placeholder(self):

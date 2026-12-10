@@ -36,14 +36,15 @@ _MAGNUS_SPLIT_LABELS = {
     "Arquivo único (config + sons)": False,
     "Arquivos separados (config, gravações e sons)": True,
 }
-_ACCOUNT_MODE_REGISTER = "register"
-_ACCOUNT_MODE_LOGIN = "login"
+# UOE novo: a central tem conta própria (conta de serviço, token uoe_svc_...). Ou o técnico
+# cria ela aqui com a chave de provisionamento (uoe_prv_..., só cria centrais), ou cola o
+# token de uma central já criada no painel. Nenhuma senha de admin passa pela central.
+_ACCOUNT_MODE_CREATE = "create"
 _ACCOUNT_MODE_TOKEN = "token"
-_ACCOUNT_ACTION_LABELS = {
-    "Criar novo usuário no UOE": _ACCOUNT_MODE_REGISTER,
-    "Usuário já existe": _ACCOUNT_MODE_LOGIN,
-    "Usar um token já autenticado": _ACCOUNT_MODE_TOKEN,
-}
+_CREATE_LABEL = "Criar a central no UOE (chave de provisionamento)"
+_TOKEN_LABEL = "Usar o token de uma central já criada no painel"
+_ACCOUNT_ACTION_LABELS = {_CREATE_LABEL: _ACCOUNT_MODE_CREATE, _TOKEN_LABEL: _ACCOUNT_MODE_TOKEN}
+_CENTRAL_TOKEN_PROMPT = "Token da central (uoe_svc_...):"
 
 
 def _is_interactive():
@@ -202,130 +203,135 @@ def _resolve_script(script, custom_command, issabel_recordings, magnus_split, in
     return script, custom_command, issabel_recordings, magnus_split
 
 
-def _resolve_schedule(minute, hour, interactive):
+def _resolve_schedule(minute, hour, interactive, previous=None):
+    # previous: (minuto, hora) da linha que já mandava pro UOE -- na migração, o horário
+    # da central continua o mesmo (às vezes foi combinado com o cliente).
     if minute is None:
-        if not interactive:
+        if previous:
+            minute = ask_text("Minuto de execução (0-59):", default=previous[0]) if interactive else previous[0]
+        elif not interactive:
             raise click.ClickException("informe --cron-minute e --cron-hour.")
-        # sugestão aleatória (não um horário fixo) pra não empilhar toda cron
-        # nova no mesmo minuto/hora dos outros clientes.
-        minute = ask_text("Minuto de execução (0-59):", default=str(random.randint(0, 59)))
+        else:
+            # sugestão aleatória (não um horário fixo) pra não empilhar toda cron
+            # nova no mesmo minuto/hora dos outros clientes.
+            minute = ask_text("Minuto de execução (0-59):", default=str(random.randint(0, 59)))
         if minute is None:
             return None, None
     if hour is None:
-        if not interactive:
+        if previous:
+            hour = ask_text("Hora de execução (0-23):", default=previous[1]) if interactive else previous[1]
+        elif not interactive:
             raise click.ClickException("informe --cron-minute e --cron-hour.")
-        hour = ask_text("Hora de execução (0-23):", default=str(random.randint(0, 6)))
+        else:
+            hour = ask_text("Hora de execução (0-23):", default=str(random.randint(0, 6)))
         if hour is None:
             return None, None
     return minute, hour
 
 
+def _read_central_token(token_file, interactive):
+    """Token de uma central (uoe_svc_...). None se o técnico desistiu no prompt."""
+    token = _read_secret_file(token_file)
+    if token is None:
+        if not interactive:
+            raise click.ClickException("informe --token-file (token da central, uoe_svc_...).")
+        token = ask_password(_CENTRAL_TOKEN_PROMPT)
+        if token is None:
+            return None
+    if not uoe_client.is_central_token(token):
+        raise click.ClickException(
+            "isso não é um token de central (uoe_svc_...). Crie a central no painel do UOE "
+            "(contas > centrais) e cole o token dela, ou use a chave de provisionamento."
+        )
+    return token
+
+
+def _resolve_account_mode(opts, interactive):
+    mode = opts["account_mode"]
+    if mode is not None:
+        return mode
+    if interactive:
+        label = ask_select("Conta da central no UOE:", list(_ACCOUNT_ACTION_LABELS), default=_CREATE_LABEL)
+        return _ACCOUNT_ACTION_LABELS[label] if label else None
+    # headless: o arquivo informado diz o modo
+    if opts["token_file"]:
+        return _ACCOUNT_MODE_TOKEN
+    if opts["provisioning_key_file"]:
+        return _ACCOUNT_MODE_CREATE
+    raise click.ClickException(
+        "informe --account-mode create (com --provisioning-key-file) ou token (com --token-file)."
+    )
+
+
+def _create_central(logger, opts, interactive):
+    """Cria a central com a chave de provisionamento. Devolve (nome, root_path, token) ou None."""
+    root_path = _resolve_root_path(
+        opts["root_path"], opts["id_cliente"], opts["id_contrato"], opts["empresa"], interactive,
+    )
+    if root_path is None:
+        return None
+
+    name = opts["central_name"]
+    if name is None:
+        suggestion = uoe_client.central_name_from(root_path)
+        name = ask_text("Nome da central no UOE:", default=suggestion) if interactive else suggestion
+        if name is None:
+            return None
+    if not uoe_client.is_valid_central_name(name):
+        raise click.ClickException(
+            f"nome de central inválido: '{name}' (use letras minúsculas, números e -, de 2 a 64 caracteres)."
+        )
+
+    # a chave nunca fica gravada na central: é pedida a cada central nova, como a senha do root era
+    key = _read_secret_file(opts["provisioning_key_file"])
+    if key is None:
+        if not interactive:
+            raise click.ClickException("informe --provisioning-key-file (chave de provisionamento, uoe_prv_...).")
+        key = ask_password("Chave de provisionamento do UOE (uoe_prv_...):")
+        if key is None:
+            return None
+    if not uoe_client.is_provisioning_key(key):
+        raise click.ClickException(
+            "isso não é uma chave de provisionamento (uoe_prv_...). Peça uma em contas > chaves, no painel do UOE."
+        )
+
+    try:
+        with widgets.spinner(f"Criando a central '{name}' no UOE..."):
+            result = uoe_client.provision_central(key, name, root_path)
+    except uoe_client.UOEError as e:
+        logger.error(f"criação da central '{name}' falhou: {e}")
+        if e.status == 409:
+            raise click.ClickException(
+                f"a central '{name}' já existe no UOE. Gere um token novo pra ela no painel "
+                "(contas > centrais) e rode o setup escolhendo usar o token."
+            )
+        if e.status == 401:
+            raise click.ClickException("chave de provisionamento inválida ou revogada.")
+        raise click.ClickException(f"falha ao criar a central '{name}' no UOE: {e}")
+    widgets.success(f"central '{name}' criada no UOE (root_path={root_path}).")
+    return name, root_path, result["token"]
+
+
 def _run_setup(logger, opts, interactive):
     pbackup_root = _ensure_pbackup(logger)
+    # horário da linha que já mandava pro UOE (antes do review, que pode apagar ela)
+    previous_schedule = crontab.legacy_uoe_schedule(crontab.read_crontab())
     _review_legacy_cron(interactive)
 
-    # decide ANTES de qualquer outra coisa -- root_path só existe pro cadastro
-    # (register), e o resto dos prompts muda de "defina" (criando algo novo)
-    # pra "informe" (login em algo que já existe) uma vez que isso é sabido.
-    account_mode = opts["account_mode"]
+    account_mode = _resolve_account_mode(opts, interactive)
     if account_mode is None:
-        if interactive:
-            action = ask_select(
-                "Usuário no UOE:", list(_ACCOUNT_ACTION_LABELS),
-                default="Criar novo usuário no UOE",
-            )
-            if action is None:
-                return
-            account_mode = _ACCOUNT_ACTION_LABELS[action]
-        else:
-            account_mode = _ACCOUNT_MODE_REGISTER  # headless sem flag = comportamento antigo (registra)
+        return
 
-    root_path = None
-    if account_mode == _ACCOUNT_MODE_REGISTER:
-        root_path = _resolve_root_path(
-            opts["root_path"], opts["id_cliente"], opts["id_contrato"], opts["empresa"], interactive,
-        )
-        if root_path is None:
+    if account_mode == _ACCOUNT_MODE_CREATE:
+        created = _create_central(logger, opts, interactive)
+        if created is None:
             return
-
-    if account_mode == _ACCOUNT_MODE_TOKEN:
-        # nem cria usuário nem loga -- o token já foi obtido em outro lugar (ex.:
-        # gerado direto no UOE). Sem senha nenhuma envolvida aqui.
-        token = _read_secret_file(opts["token_file"])
-        if token is None:
-            if not interactive:
-                raise click.ClickException("informe --token-file (token já autenticado no UOE).")
-            token = ask_password("Token já autenticado no UOE:")
-            if token is None:
-                return
-        username = opts["username"] or "-"
+        central, root_path, token = created
     else:
-        username = opts["username"]
-        if username is None:
-            if not interactive:
-                raise click.ClickException("informe --username.")
-            prompt = (
-                "Usuário do cliente já cadastrado no UOE:" if account_mode == _ACCOUNT_MODE_LOGIN
-                else "Defina o usuário do cliente no UOE:"
-            )
-            username = ask_text(prompt)
-            if username is None:
-                return
-
-        # nunca deriva/hardcoda uma fórmula de senha -- repo é público, uma fórmula
-        # fixa no fonte revelaria como adivinhar a senha de qualquer cliente sabendo
-        # só o username (ver ADR 0001). o técnico sempre digita a senha de verdade.
-        password = _read_secret_file(opts["password_file"])
-        if password is None:
-            if not interactive:
-                raise click.ClickException("informe --password-file (senha do cliente a ser criado).")
-            prompt = (
-                f"Senha do usuário '{username}' no UOE:" if account_mode == _ACCOUNT_MODE_LOGIN
-                else f"Defina a senha do usuário '{username}' no UOE:"
-            )
-            password = ask_password(prompt)
-            if password is None:
-                return
-
-        if account_mode == _ACCOUNT_MODE_REGISTER:
-            # senha de root só é necessária pra registrar um usuário novo -- quem
-            # já existe não precisa que o técnico saiba/digite a senha do superadmin.
-            admin_password = _read_secret_file(opts["admin_password_file"])
-            if admin_password is None:
-                if not interactive:
-                    raise click.ClickException("informe --admin-password-file.")
-                admin_password = ask_password(
-                    "⚠️  Senha do usuário ROOT (superadmin) do UOE -- NÃO é a senha do cliente:"
-                )
-                if admin_password is None:
-                    return
-
-            with widgets.spinner("Autenticando como superadmin..."):
-                try:
-                    admin_token = uoe_client.login("root", admin_password)
-                except uoe_client.UOEError as e:
-                    raise click.ClickException(f"falha no login do superadmin: {e}")
-
-            try:
-                with widgets.spinner(f"Registrando '{username}' no UOE..."):
-                    uoe_client.register(admin_token, username, password, root_path)
-                widgets.success(f"usuário '{username}' registrado (root_path={root_path}).")
-            except uoe_client.UOEError as e:
-                logger.error(f"register de '{username}' falhou: {e}")
-                skip = interactive and ask_confirm(
-                    f"Falha ao registrar (HTTP {e.status}): {e.body}\n"
-                    "Isso pode ser porque o usuário já existe. Pular pro login e continuar?",
-                    default=False,
-                )
-                if not skip:
-                    raise click.ClickException(f"falha ao registrar '{username}' no UOE: {e}")
-
-        with widgets.spinner(f"Autenticando '{username}'..."):
-            try:
-                token = uoe_client.login(username, password)
-            except uoe_client.UOEError as e:
-                raise click.ClickException(f"falha no login de '{username}': {e}")
-        widgets.success("token obtido.")
+        token = _read_central_token(opts["token_file"], interactive)
+        if token is None:
+            return
+        central, root_path = opts["central_name"] or "-", opts["root_path"] or "-"
 
     script, custom_command, issabel_recordings, magnus_split = _resolve_script(
         opts["script"], opts["custom_command"], opts["issabel_recordings"], opts["magnus_split"], interactive,
@@ -333,7 +339,7 @@ def _run_setup(logger, opts, interactive):
     if script is None:
         return
 
-    minute, hour = _resolve_schedule(opts["cron_minute"], opts["cron_hour"], interactive)
+    minute, hour = _resolve_schedule(opts["cron_minute"], opts["cron_hour"], interactive, previous=previous_schedule)
     if minute is None:
         return
 
@@ -346,32 +352,23 @@ def _run_setup(logger, opts, interactive):
     widgets.success("cron atualizada.")
 
     state.save(_state_path(), {
-        "username": username, "token": token, "root_path": root_path or "-",
+        "central": central, "token": token, "root_path": root_path,
         "script": script, "custom_command": custom_command, "issabel_recordings": issabel_recordings,
         "magnus_split": magnus_split, "pbackup_root": pbackup_root, "cron_minute": minute, "cron_hour": hour,
     })
-    logger.info(f"autobackup setup concluído -- username={username} script={script}")
+    logger.info(f"autobackup setup concluído -- central={central} script={script}")
 
 
-def _run_relogin(logger, password_file, interactive):
+def _run_token(logger, token_file, interactive):
     saved = state.load(_state_path())
     if saved is None:
         raise click.ClickException("nada configurado ainda -- rode `pvx autobackup setup` primeiro.")
 
-    password = _read_secret_file(password_file)
-    if password is None:
-        if not interactive:
-            raise click.ClickException("informe --password-file.")
-        password = ask_password(f"Senha atual de '{saved['username']}':")
-        if password is None:
-            return
+    token = _read_central_token(token_file, interactive)
+    if token is None:
+        return
 
-    with widgets.spinner(f"Autenticando '{saved['username']}'..."):
-        try:
-            token = uoe_client.login(saved["username"], password)
-        except uoe_client.UOEError as e:
-            raise click.ClickException(f"falha no login de '{saved['username']}': {e}")
-
+    # mesmo script, opções e horário; o endereço sai do uoe_client (https)
     command = backup_scripts.build_command(
         saved["script"], token,
         pbackup_root=saved.get("pbackup_root"), custom_template=saved.get("custom_command"),
@@ -382,12 +379,15 @@ def _run_relogin(logger, password_file, interactive):
     crontab.write_crontab(crontab.upsert_managed_entry(crontab.read_crontab(), cron_line))
 
     saved["token"] = token
+    # estado de antes do UOE novo guardava o usuário (conta de pessoa); a central agora tem conta própria
+    if "username" in saved:
+        saved["central"] = saved.pop("username")
     state.save(_state_path(), saved)
-    logger.info(f"autobackup relogin concluído -- username={saved['username']}.")
-    widgets.success("token renovado e cron atualizada.")
+    logger.info(f"autobackup token trocado -- central={saved.get('central', '-')}.")
+    widgets.success("token trocado e cron atualizada.")
 
 
-def _run_remove(logger, yes, delete_remote_user, admin_password_file, interactive):
+def _run_remove(logger, yes, interactive):
     lines = crontab.read_crontab()
     managed = crontab.find_managed_entry(lines)
     saved = state.load(_state_path())
@@ -406,58 +406,39 @@ def _run_remove(logger, yes, delete_remote_user, admin_password_file, interactiv
         new_lines, _ = crontab.remove_managed_entry(lines)
         crontab.write_crontab(new_lines)
 
-    # ação separada e mais destrutiva -- --yes (da remoção da cron) nunca implica
-    # isso sozinho, precisa do próprio flag ou confirmação explícita dessa pergunta.
-    if saved and (delete_remote_user or (interactive and ask_confirm(
-        "Também apagar o usuário no UOE (ação remota, mais destrutiva)?", default=False,
-    ))):
-        admin_password = _read_secret_file(admin_password_file)
-        if admin_password is None:
-            admin_password = ask_password(
-                "⚠️  Senha do usuário ROOT (superadmin) do UOE -- NÃO é a senha do cliente:"
-            ) if interactive else None
-        if admin_password is None:
-            raise click.ClickException("informe --admin-password-file pra apagar o usuário remoto.")
-        with widgets.spinner("Autenticando como superadmin..."):
-            try:
-                admin_token = uoe_client.login("root", admin_password)
-            except uoe_client.UOEError as e:
-                raise click.ClickException(f"falha no login do superadmin: {e}")
-        with widgets.spinner(f"Apagando '{saved['username']}' no UOE..."):
-            try:
-                uoe_client.delete_user(admin_token, saved["username"])
-            except uoe_client.UOEError as e:
-                raise click.ClickException(f"falha ao apagar '{saved['username']}': {e}")
-        widgets.success(f"usuário '{saved['username']}' apagado no UOE.")
-
     state.remove(_state_path())
     logger.info("autobackup remove concluído.")
     widgets.success("removido.")
+    # a central não alcança as rotas de admin do UOE: o token dela continua valendo até ser revogado lá
+    central = (saved or {}).get("central") or (saved or {}).get("username")
+    click.echo(
+        f"Para a conta da central{f' {central}' if central else ''} parar de valer no UOE, "
+        "revogue ou apague ela no painel (contas > centrais)."
+    )
 
 
 class AutobackupModule(PvxModule):
     name = "autobackup"
-    version = "0.1.19"
+    version = "0.2.0"
 
     def cli_group(self):
         @click.group(name="autobackup")
         def group():
             pass
 
-        @group.command(name="setup", help="registra a central no UOE e agenda o backup na cron.")
+        @group.command(name="setup", help="cria (ou usa) a conta da central no UOE e agenda o backup na cron.")
         @click.option("--root-path", default=None)
         @click.option("--id-cliente", default=None)
         @click.option("--id-contrato", default=None)
         @click.option("--empresa", default=None)
-        @click.option("--username", default=None)
-        @click.option("--password-file", default=None, help="arquivo com a senha a definir pro cliente (sem terminal pra digitar).")
-        @click.option("--admin-password-file", default=None, help="arquivo com a senha do root/superadmin do UOE.")
+        @click.option("--central-name", default=None, help="nome da central no UOE (padrão: o fim do root_path).")
         @click.option(
-            "--account-mode", type=click.Choice(["register", "login", "token"]), default=None,
-            help="register cria o usuário, login usa um usuário já existente, "
-                 "token usa um token já autenticado (nenhum dos dois, sem senha nenhuma).",
+            "--account-mode", type=click.Choice([_ACCOUNT_MODE_CREATE, _ACCOUNT_MODE_TOKEN]), default=None,
+            help="create cria a central com a chave de provisionamento; token usa o token de uma central "
+                 "já criada no painel. Sem a flag, headless deduz pelo arquivo informado.",
         )
-        @click.option("--token-file", default=None, help="arquivo com um token já autenticado (--account-mode token).")
+        @click.option("--provisioning-key-file", default=None, help="arquivo com a chave de provisionamento (uoe_prv_...).")
+        @click.option("--token-file", default=None, help="arquivo com o token da central (uoe_svc_...).")
         @click.option("--script", type=click.Choice(backup_scripts.SCRIPTS), default=None)
         @click.option(
             "--issabel-recordings/--issabel-config-only", default=None,
@@ -482,31 +463,31 @@ class AutobackupModule(PvxModule):
                 if interactive:
                     widgets.pause()
 
-        @group.command(name="relogin", help="renova o token expirado e atualiza a cron.")
-        @click.option("--password-file", default=None, help="arquivo com a senha atual do client user.")
-        def relogin_cmd(password_file):
+        def _token_cmd(token_file):
             logger = self.get_logger()
             interactive = _is_interactive()
-            try:
-                _run_relogin(logger, password_file, interactive)
-            except click.ClickException:
-                raise
-            else:
-                if interactive:
-                    widgets.pause()
+            _run_token(logger, token_file, interactive)
+            if interactive:
+                widgets.pause()
 
-        @group.command(name="remove", help="remove a cron e o estado local (e, se pedido, o usuário remoto).")
+        @group.command(name="token", help="troca o token da central e atualiza a cron (mesmo horário e opções).")
+        @click.option("--token-file", default=None, help="arquivo com o token da central (uoe_svc_...).")
+        def token_cmd(token_file):
+            _token_cmd(token_file)
+
+        # o marcador antigo da cron mandava usar `relogin`: continua funcionando
+        @group.command(name="relogin", hidden=True, help="o mesmo que `token`.")
+        @click.option("--token-file", default=None, help="arquivo com o token da central (uoe_svc_...).")
+        def relogin_cmd(token_file):
+            _token_cmd(token_file)
+
+        @group.command(name="remove", help="remove a cron e o estado local (a conta da central se revoga no painel).")
         @click.option("--yes", is_flag=True, help="pula a confirmação de remover a cron/estado local.")
-        @click.option(
-            "--delete-remote-user", is_flag=True,
-            help="também apaga o usuário no UOE (ação separada e mais destrutiva -- --yes sozinho não cobre isso).",
-        )
-        @click.option("--admin-password-file", default=None, help="arquivo com a senha do root/superadmin do UOE.")
-        def remove_cmd(yes, delete_remote_user, admin_password_file):
+        def remove_cmd(yes):
             logger = self.get_logger()
             interactive = _is_interactive()
             try:
-                _run_remove(logger, yes, delete_remote_user, admin_password_file, interactive)
+                _run_remove(logger, yes, interactive)
             except click.ClickException:
                 raise
             else:
@@ -531,7 +512,11 @@ class AutobackupModule(PvxModule):
                     widgets.pause()
                 return
 
-            widgets.check_result(f"autobackup configurado (username={saved['username']})", "ok")
+            # estado de antes do UOE novo tinha "username" (conta de pessoa)
+            central = saved.get("central") or saved.get("username", "-")
+            widgets.check_result(f"autobackup configurado (central={central})", "ok")
+            if "username" in saved:
+                click.echo("  conta antiga de usuário: rode `pvx autobackup token` com o token da central.")
             click.echo(f"  root_path: {saved.get('root_path', '-')}")
             click.echo(f"  script: {saved.get('script', '-')}")
             click.echo(f"  cron: {saved.get('cron_minute', '?')} {saved.get('cron_hour', '?')} * * *")
