@@ -10,16 +10,25 @@ import pbackup_ops
 import uoe_client
 from main import _read_secret_file, _resolve_schedule, _resolve_script, cli
 
-# conteúdo nunca é checado de verdade (uoe_client.login/register são mockados em
-# todo teste) -- só precisa ser um arquivo real e legível pro _read_secret_file.
-_PW_FILE = tempfile.NamedTemporaryFile(mode="w", suffix=".pw", delete=False)
-_PW_FILE.write("rootpw")
-_PW_FILE.close()
-PASSWORD_FILE = _PW_FILE.name
+CENTRAL = "uoe_svc_" + "A" * 43
+KEY = "uoe_prv_" + "B" * 43
+
+
+def _secret_file(content):
+    f = tempfile.NamedTemporaryFile(mode="w", suffix=".secret", delete=False)
+    f.write(content)
+    f.close()
+    return f.name
+
+
+KEY_FILE = _secret_file(KEY)
+TOKEN_FILE = _secret_file(CENTRAL)
+JWT_FILE = _secret_file("eyJhbGciOiJIUzI1NiJ9.eyJ1c2VybmFtZSI6ImEifQ.assinatura")
+PASSWORD_FILE = _secret_file("rootpw")  # usado só no teste do _read_secret_file
+
 
 def _without_flag(args, flag):
-    # remove só o par <flag> <valor>, não qualquer outro uso do mesmo valor
-    # (ex.: PASSWORD_FILE reaparece em --admin-password-file também).
+    # remove só o par <flag> <valor>
     result = list(args)
     if flag in result:
         i = result.index(flag)
@@ -29,10 +38,18 @@ def _without_flag(args, flag):
 
 BASE_SETUP_ARGS = [
     "setup",
+    "--account-mode", "create",
     "--root-path", "clientes/1-2-empresa",
-    "--username", "empresa",
-    "--password-file", PASSWORD_FILE,
-    "--admin-password-file", PASSWORD_FILE,
+    "--provisioning-key-file", KEY_FILE,
+    "--script", "issabel",
+    "--issabel-config-only",
+    "--cron-minute", "25",
+    "--cron-hour", "2",
+]
+TOKEN_SETUP_ARGS = [
+    "setup",
+    "--account-mode", "token",
+    "--token-file", TOKEN_FILE,
     "--script", "issabel",
     "--issabel-config-only",
     "--cron-minute", "25",
@@ -177,7 +194,7 @@ class ResolveScheduleTest(unittest.TestCase):
 
 class SetupCommandTest(unittest.TestCase):
     def _invoke(self, args, is_tty=False, pbackup_root="/root/pbackup", pbackup_version=(1, 3, 2),
-                register_error=None, login_side_effect=None):
+                provision_side_effect=None, cron=None):
         with patch("main._is_interactive", return_value=is_tty), \
              patch("main.pbackup_ops.find_install", return_value=pbackup_root), \
              patch("main.pbackup_ops.installed_version", return_value=pbackup_version), \
@@ -187,39 +204,178 @@ class SetupCommandTest(unittest.TestCase):
              ), \
              patch("main.pbackup_ops.fresh_install", return_value="/opt/pbackup") as mock_fresh, \
              patch("main.pbackup_ops.update_in_place") as mock_update, \
-             patch("main.crontab.read_crontab", return_value=[]), \
-             patch("main.crontab.find_legacy_candidates", return_value=[]), \
+             patch("main.crontab.read_crontab", return_value=list(cron or [])), \
              patch("main.crontab.write_crontab") as mock_write_crontab, \
              patch(
-                 "main.uoe_client.login", side_effect=login_side_effect or (lambda u, p: f"token-{u}"),
-             ) as mock_login, \
-             patch("main.uoe_client.register", side_effect=register_error) as mock_register, \
+                 "main.uoe_client.provision_central",
+                 side_effect=provision_side_effect or (lambda key, name, root: {"token": CENTRAL, "account": {"name": name}}),
+             ) as mock_provision, \
              patch("main.state.save") as mock_state_save, \
              patch("main.AutobackupModule.get_logger"):
             result = CliRunner().invoke(cli.cli_group(), args)
             return result, {
                 "fresh_install": mock_fresh, "update_in_place": mock_update,
-                "write_crontab": mock_write_crontab, "state_save": mock_state_save,
-                "login": mock_login, "register": mock_register,
+                "write_crontab": mock_write_crontab, "state_save": mock_state_save, "provision": mock_provision,
             }
 
-    def test_happy_path_writes_the_managed_cron_entry_and_state(self):
+    # ---- criar a central com a chave de provisionamento ----
+    def test_create_provisions_the_central_and_writes_cron_and_state(self):
         result, mocks = self._invoke(BASE_SETUP_ARGS)
         self.assertEqual(result.exit_code, 0, result.output)
-        mocks["fresh_install"].assert_not_called()
-        mocks["update_in_place"].assert_not_called()
+        mocks["provision"].assert_called_once_with(KEY, "1-2-empresa", "clientes/1-2-empresa")
 
         cron_lines = mocks["write_crontab"].call_args.args[0]
         self.assertIn("# gerenciado pelo pvx autobackup", cron_lines[-2])
         self.assertIn("25 2 * * *", cron_lines[-1])
         self.assertIn("issabel-upload", cron_lines[-1])
-        self.assertIn("token-empresa", cron_lines[-1])
+        self.assertIn("https://uoe.interno.falevox.com.br/v1/upload", cron_lines[-1])
+        self.assertIn(CENTRAL, cron_lines[-1])
 
         saved = mocks["state_save"].call_args.args[1]
-        self.assertEqual(saved["username"], "empresa")
-        self.assertEqual(saved["token"], "token-empresa")
-        self.assertEqual(saved["script"], "issabel")
+        self.assertEqual(saved["central"], "1-2-empresa")
+        self.assertEqual(saved["token"], CENTRAL)
+        self.assertEqual(saved["root_path"], "clientes/1-2-empresa")
+        self.assertNotIn(KEY, str(saved))  # a chave nunca fica na central
 
+    def test_central_name_flag_overrides_the_suggestion(self):
+        result, mocks = self._invoke(BASE_SETUP_ARGS + ["--central-name", "matriz-sp"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        mocks["provision"].assert_called_once_with(KEY, "matriz-sp", "clientes/1-2-empresa")
+
+    def test_invalid_central_name_is_refused_before_calling_the_uoe(self):
+        result, mocks = self._invoke(BASE_SETUP_ARGS + ["--central-name", "Matriz SP"])
+        self.assertNotEqual(result.exit_code, 0)
+        mocks["provision"].assert_not_called()
+
+    def test_something_that_is_not_a_provisioning_key_is_refused(self):
+        args = _without_flag(BASE_SETUP_ARGS, "--provisioning-key-file") + ["--provisioning-key-file", TOKEN_FILE]
+        result, mocks = self._invoke(args)
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("uoe_prv_", result.output)
+        mocks["provision"].assert_not_called()
+
+    def test_existing_central_explains_how_to_use_its_token_instead(self):
+        result, mocks = self._invoke(BASE_SETUP_ARGS, provision_side_effect=uoe_client.UOEError(409, '{"error":"existe"}'))
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertNotIn("Traceback", result.output)
+        self.assertIn("já existe", result.output)
+        self.assertIn("token", result.output)
+        mocks["state_save"].assert_not_called()
+
+    def test_revoked_or_unknown_key_says_so(self):
+        result, _ = self._invoke(BASE_SETUP_ARGS, provision_side_effect=uoe_client.UOEError(401, '{"message":"Invalid token"}'))
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("chave", result.output.lower())
+
+    def test_headless_create_without_key_file_is_an_error(self):
+        result, mocks = self._invoke(_without_flag(BASE_SETUP_ARGS, "--provisioning-key-file"))
+        self.assertNotEqual(result.exit_code, 0)
+        mocks["provision"].assert_not_called()
+
+    def test_interactive_create_asks_the_key_with_a_hidden_prompt(self):
+        args = _without_flag(BASE_SETUP_ARGS, "--provisioning-key-file")
+        with patch("main.ask_password", return_value=KEY) as mock_password, \
+             patch("main.ask_text", return_value="1-2-empresa"):
+            result, mocks = self._invoke(args, is_tty=True)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("chave de provisionamento", mock_password.call_args.args[0].lower())
+        mocks["provision"].assert_called_once()
+
+    def test_interactive_create_suggests_the_central_name_from_the_root_path(self):
+        with patch("main.ask_text", return_value="1-2-empresa") as mock_text:
+            result, _ = self._invoke(BASE_SETUP_ARGS, is_tty=True)
+        self.assertEqual(result.exit_code, 0, result.output)
+        name_prompt = [c for c in mock_text.call_args_list if "central" in c.args[0].lower()][0]
+        self.assertEqual(name_prompt.kwargs.get("default"), "1-2-empresa")
+
+    def test_headless_create_requires_root_path(self):
+        result, mocks = self._invoke(_without_flag(BASE_SETUP_ARGS, "--root-path"))
+        self.assertNotEqual(result.exit_code, 0)
+        mocks["provision"].assert_not_called()
+
+    # ---- token de uma central já criada no painel ----
+    def test_token_mode_uses_the_token_and_never_calls_the_uoe(self):
+        result, mocks = self._invoke(TOKEN_SETUP_ARGS)
+        self.assertEqual(result.exit_code, 0, result.output)
+        mocks["provision"].assert_not_called()
+        saved = mocks["state_save"].call_args.args[1]
+        self.assertEqual(saved["token"], CENTRAL)
+        self.assertIn(CENTRAL, mocks["write_crontab"].call_args.args[0][-1])
+
+    def test_token_mode_refuses_an_old_user_token(self):
+        args = _without_flag(TOKEN_SETUP_ARGS, "--token-file") + ["--token-file", JWT_FILE]
+        result, mocks = self._invoke(args)
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("uoe_svc_", result.output)
+        mocks["state_save"].assert_not_called()
+
+    def test_token_mode_prompts_for_the_token_when_interactive(self):
+        args = _without_flag(TOKEN_SETUP_ARGS, "--token-file")
+        with patch("main.ask_password", return_value=CENTRAL) as mock_password:
+            result, mocks = self._invoke(args, is_tty=True)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("uoe_svc_", mock_password.call_args.args[0])
+        self.assertEqual(mocks["state_save"].call_args.args[1]["token"], CENTRAL)
+
+    def test_token_mode_headless_without_token_file_is_an_error(self):
+        result, _ = self._invoke(_without_flag(TOKEN_SETUP_ARGS, "--token-file"))
+        self.assertNotEqual(result.exit_code, 0)
+
+    # ---- qual modo ----
+    def test_interactive_asks_create_vs_token_defaulting_to_create(self):
+        args = _without_flag(BASE_SETUP_ARGS, "--account-mode")
+        with patch("main.ask_select", return_value="Criar a central no UOE (chave de provisionamento)") as mock_select, \
+             patch("main.ask_text", return_value="1-2-empresa"):
+            result, mocks = self._invoke(args, is_tty=True)
+        self.assertEqual(result.exit_code, 0, result.output)
+        call = mock_select.call_args_list[0]
+        self.assertEqual(call.args[1], [
+            "Criar a central no UOE (chave de provisionamento)",
+            "Usar o token de uma central já criada no painel",
+        ])
+        self.assertEqual(call.kwargs.get("default"), "Criar a central no UOE (chave de provisionamento)")
+        mocks["provision"].assert_called_once()
+
+    def test_escaping_the_mode_menu_aborts_cleanly(self):
+        args = _without_flag(BASE_SETUP_ARGS, "--account-mode")
+        with patch("main.ask_select", return_value=None):
+            result, mocks = self._invoke(args, is_tty=True)
+        self.assertEqual(result.exit_code, 0, result.output)
+        mocks["provision"].assert_not_called()
+        mocks["state_save"].assert_not_called()
+
+    def test_headless_mode_is_inferred_from_the_file_given(self):
+        result, mocks = self._invoke(_without_flag(TOKEN_SETUP_ARGS, "--account-mode"))
+        self.assertEqual(result.exit_code, 0, result.output)
+        mocks["provision"].assert_not_called()
+        result, mocks = self._invoke(_without_flag(BASE_SETUP_ARGS, "--account-mode"))
+        self.assertEqual(result.exit_code, 0, result.output)
+        mocks["provision"].assert_called_once()
+
+    def test_headless_without_mode_or_files_is_an_error(self):
+        args = _without_flag(_without_flag(BASE_SETUP_ARGS, "--account-mode"), "--provisioning-key-file")
+        result, _ = self._invoke(args)
+        self.assertNotEqual(result.exit_code, 0)
+
+    # ---- horário: reaproveita o da linha antiga ----
+    def test_reuses_the_schedule_of_the_old_uoe_line(self):
+        old = "40 3 * * * bash /root/pbackup/scripts/issabel.sh -t http://uoe.interno.falevox.com.br/v1/upload:/ --token eyJ"
+        args = _without_flag(_without_flag(TOKEN_SETUP_ARGS, "--cron-minute"), "--cron-hour")
+        result, mocks = self._invoke(args, cron=[old])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertTrue(mocks["write_crontab"].call_args.args[0][-1].startswith("40 3 * * * "))
+
+    def test_interactive_offers_the_old_schedule_as_default(self):
+        old = "40 3 * * * bash issabel.sh -t http://uoe/v1/upload:/ --token eyJ"
+        args = _without_flag(_without_flag(TOKEN_SETUP_ARGS, "--cron-minute"), "--cron-hour")
+        with patch("main.ask_text", side_effect=lambda prompt, default=None: default) as mock_text, \
+             patch("main.ask_checkbox", return_value=[]):
+            result, _ = self._invoke(args, is_tty=True, cron=[old])
+        self.assertEqual(result.exit_code, 0, result.output)
+        defaults = [c.kwargs.get("default") for c in mock_text.call_args_list]
+        self.assertEqual(defaults, ["40", "3"])
+
+    # ---- pbackup e pausa (sem mudança) ----
     def test_installs_pbackup_when_missing(self):
         result, mocks = self._invoke(BASE_SETUP_ARGS, pbackup_root=None, pbackup_version=None)
         self.assertEqual(result.exit_code, 0, result.output)
@@ -232,146 +388,9 @@ class SetupCommandTest(unittest.TestCase):
         mocks["update_in_place"].assert_called_once_with("/root/pbackup")
         mocks["fresh_install"].assert_not_called()
 
-    def test_register_failure_is_fatal_by_default(self):
-        result, _ = self._invoke(
-            BASE_SETUP_ARGS, register_error=uoe_client.UOEError(500, "Internal Server Error"),
-        )
-        self.assertNotEqual(result.exit_code, 0)
-        self.assertNotIn("Traceback", result.output)
-
-    def test_register_failure_offers_a_skip_to_login_when_interactive(self):
-        with patch("main.ask_select", return_value="Criar novo usuário no UOE"), \
-             patch("main.ask_confirm", return_value=True):
-            result, mocks = self._invoke(
-                BASE_SETUP_ARGS, is_tty=True,
-                register_error=uoe_client.UOEError(500, "Internal Server Error"),
-            )
-        self.assertEqual(result.exit_code, 0, result.output)
-        mocks["state_save"].assert_called_once()
-
-    def test_login_mode_never_calls_register(self):
-        result, mocks = self._invoke(BASE_SETUP_ARGS + ["--account-mode", "login"])
-        self.assertEqual(result.exit_code, 0, result.output)
-        mocks["register"].assert_not_called()
-
-    def test_login_mode_also_skips_the_admin_login(self):
-        # pedido ao vivo: pra um usuário que já existe, o técnico não devia
-        # precisar da senha de root só pra logar -- ela só serve pro register.
-        args = _without_flag(BASE_SETUP_ARGS, "--admin-password-file") + ["--account-mode", "login"]
-        result, mocks = self._invoke(args)
-        self.assertEqual(result.exit_code, 0, result.output)
-        mocks["register"].assert_not_called()
-        mocks["login"].assert_called_once_with("empresa", "rootpw")
-
-    def test_interactive_asks_create_vs_login_vs_token_defaulting_to_create(self):
-        with patch("main.ask_select", return_value="Criar novo usuário no UOE") as mock_select:
-            result, mocks = self._invoke(BASE_SETUP_ARGS, is_tty=True)
-        self.assertEqual(result.exit_code, 0, result.output)
-        call = mock_select.call_args
-        self.assertEqual(
-            call.args[1], ["Criar novo usuário no UOE", "Usuário já existe", "Usar um token já autenticado"],
-        )
-        self.assertEqual(call.kwargs.get("default"), "Criar novo usuário no UOE")
-        mocks["register"].assert_called_once()
-
-    def test_interactive_choosing_existing_user_skips_admin_login_and_register(self):
-        with patch("main.ask_select", return_value="Usuário já existe"):
-            args = _without_flag(BASE_SETUP_ARGS, "--admin-password-file")
-            result, mocks = self._invoke(args, is_tty=True)
-        self.assertEqual(result.exit_code, 0, result.output)
-        mocks["register"].assert_not_called()
-        mocks["login"].assert_called_once_with("empresa", "rootpw")
-
-    def test_escaping_the_account_action_menu_aborts_cleanly(self):
-        with patch("main.ask_select", return_value=None), patch("main.uoe_client.login") as mock_login:
-            result, mocks = self._invoke(BASE_SETUP_ARGS, is_tty=True)
-        self.assertEqual(result.exit_code, 0, result.output)
-        mock_login.assert_not_called()
-        mocks["state_save"].assert_not_called()
-
-    def test_account_mode_flag_never_asks_the_account_action_menu(self):
-        with patch("main.ask_select") as mock_select:
-            result, _ = self._invoke(BASE_SETUP_ARGS + ["--account-mode", "login"], is_tty=True)
-        self.assertEqual(result.exit_code, 0, result.output)
-        mock_select.assert_not_called()
-
-    def test_account_action_is_asked_before_the_username_prompt(self):
-        # pedido ao vivo: escolher "usuário já existe" só faz sentido ANTES de
-        # perguntar usuário/senha -- senão o técnico já respondeu como se
-        # tivesse criando (prompt "Defina...") antes de dizer que só quer logar.
-        args = _without_flag(BASE_SETUP_ARGS, "--username")
-        order = []
-        with patch("main.ask_select", side_effect=lambda *a, **kw: order.append("select") or "Criar novo usuário no UOE"), \
-             patch("main.ask_text", side_effect=lambda *a, **kw: order.append("text") or "empresa"):
-            self._invoke(args, is_tty=True)
-        self.assertEqual(order, ["select", "text"])
-
-    def test_choosing_existing_user_does_not_use_define_wording(self):
-        args = _without_flag(_without_flag(BASE_SETUP_ARGS, "--admin-password-file"), "--password-file")
-        with patch("main.ask_select", return_value="Usuário já existe"), \
-             patch("main.ask_password", return_value="senha-existente") as mock_password:
-            result, mocks = self._invoke(args, is_tty=True)
-        self.assertEqual(result.exit_code, 0, result.output)
-        prompt = mock_password.call_args_list[0].args[0]
-        self.assertNotIn("Defina", prompt)
-        mocks["login"].assert_called_once_with("empresa", "senha-existente")
-
-    def test_choosing_existing_user_skips_the_root_path_prompt_entirely(self):
-        # pedido ao vivo: root_path só existe pro cadastro (register) -- quem
-        # só vai logar não tem por que informar isso, nem ser perguntado.
-        args = _without_flag(BASE_SETUP_ARGS, "--root-path")
-        with patch("main.ask_select", return_value="Usuário já existe") as mock_select:
-            result, mocks = self._invoke(args, is_tty=True)
-        self.assertEqual(result.exit_code, 0, result.output)
-        prompts = [call.args[0] for call in mock_select.call_args_list]
-        self.assertEqual(prompts, ["Usuário no UOE:"])
-
-    def test_headless_login_mode_does_not_require_root_path(self):
-        args = _without_flag(BASE_SETUP_ARGS, "--root-path") + ["--account-mode", "login"]
-        result, mocks = self._invoke(args)
-        self.assertEqual(result.exit_code, 0, result.output)
-        mocks["register"].assert_not_called()
-
-    def test_token_mode_skips_register_and_login_entirely(self):
-        # pedido ao vivo: 3a opção -- nem cria usuário, nem loga, só usa um token
-        # já autenticado (ex.: obtido em outro lugar).
-        args = _without_flag(
-            _without_flag(_without_flag(BASE_SETUP_ARGS, "--admin-password-file"), "--password-file"),
-            "--root-path",
-        ) + ["--account-mode", "token", "--token-file", PASSWORD_FILE]
-        result, mocks = self._invoke(args)
-        self.assertEqual(result.exit_code, 0, result.output)
-        mocks["register"].assert_not_called()
-        mocks["login"].assert_not_called()
-        saved = mocks["state_save"].call_args.args[1]
-        self.assertEqual(saved["token"], "rootpw")
-
-    def test_token_mode_prompts_for_the_token_when_interactive_and_no_file_given(self):
-        args = _without_flag(
-            _without_flag(_without_flag(BASE_SETUP_ARGS, "--admin-password-file"), "--password-file"),
-            "--root-path",
-        )
-        with patch("main.ask_select", return_value="Usar um token já autenticado"), \
-             patch("main.ask_password", return_value="token-digitado-na-mao") as mock_password:
-            result, mocks = self._invoke(args, is_tty=True)
-        self.assertEqual(result.exit_code, 0, result.output)
-        mocks["register"].assert_not_called()
-        mocks["login"].assert_not_called()
-        mock_password.assert_called_once_with("Token já autenticado no UOE:")
-        saved = mocks["state_save"].call_args.args[1]
-        self.assertEqual(saved["token"], "token-digitado-na-mao")
-
-    def test_token_mode_headless_without_token_file_is_an_error(self):
-        args = _without_flag(
-            _without_flag(_without_flag(BASE_SETUP_ARGS, "--admin-password-file"), "--password-file"),
-            "--root-path",
-        ) + ["--account-mode", "token"]
-        result, _ = self._invoke(args)
-        self.assertNotEqual(result.exit_code, 0)
-
     @patch("main.widgets.pause")
     def test_pauses_when_interactive(self, mock_pause):
-        with patch("main.ask_select", return_value="Criar novo usuário no UOE"):
+        with patch("main.ask_text", return_value="1-2-empresa"):
             result, _ = self._invoke(BASE_SETUP_ARGS, is_tty=True)
         self.assertEqual(result.exit_code, 0, result.output)
         mock_pause.assert_called_once_with()
@@ -382,43 +401,20 @@ class SetupCommandTest(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         mock_pause.assert_not_called()
 
-    def test_requires_root_path_pieces_or_flag_when_headless(self):
-        result, _ = self._invoke(["setup", "--username", "empresa", "--admin-password-file", PASSWORD_FILE])
-        self.assertNotEqual(result.exit_code, 0)
 
-    def test_requires_password_file_when_headless(self):
-        # nunca deriva/hardcoda a senha do cliente -- headless precisa do arquivo.
-        args = _without_flag(BASE_SETUP_ARGS, "--password-file")
-        result, mocks = self._invoke(args)
-        self.assertNotEqual(result.exit_code, 0)
-        mocks["state_save"].assert_not_called()
-
-    def test_interactive_prompts_for_the_password_with_no_default(self):
-        with patch("main.ask_select", return_value="Criar novo usuário no UOE"), \
-             patch("main.ask_password", side_effect=["senha-digitada-pelo-tecnico"]) as mock_password:
-            args = _without_flag(BASE_SETUP_ARGS, "--password-file")
-            result, mocks = self._invoke(args, is_tty=True)
-        self.assertEqual(result.exit_code, 0, result.output)
-        prompt = mock_password.call_args_list[0].args[0]
-        self.assertIn("empresa", prompt)
-
-    def test_root_password_prompt_is_unmistakable(self):
-        with patch("main.ask_select", return_value="Criar novo usuário no UOE"), \
-             patch("main.ask_password", return_value="senha-digitada") as mock_password:
-            args = _without_flag(BASE_SETUP_ARGS, "--admin-password-file")
-            self._invoke(args, is_tty=True)
-        prompt = mock_password.call_args_list[-1].args[0]
-        self.assertIn("ROOT", prompt)
-        self.assertIn("NÃO é a senha do cliente", prompt)
-
-
-class RelonginCommandTest(unittest.TestCase):
+class TokenCommandTest(unittest.TestCase):
+    # troca o token da central (gerado de novo no painel) e reescreve a cron com o
+    # mesmo horário e as mesmas opções -- também é como uma central antiga passa pro https.
     SAVED = {
-        "username": "empresa", "token": "old-token", "root_path": "clientes/1-2-empresa",
+        "central": "1-2-empresa", "token": "uoe_svc_" + "Z" * 43, "root_path": "clientes/1-2-empresa",
         "script": "issabel", "custom_command": None, "pbackup_root": "/root/pbackup",
         "cron_minute": "25", "cron_hour": "2",
     }
-
+    OLD_STATE = {
+        "username": "empresa", "token": "eyJ.antigo.jwt", "root_path": "clientes/1-2-empresa",
+        "script": "issabel", "custom_command": None, "pbackup_root": "/root/pbackup",
+        "cron_minute": "25", "cron_hour": "2",
+    }
     _UNSET = object()
 
     def _invoke(self, args, is_tty=False, saved=_UNSET):
@@ -429,32 +425,51 @@ class RelonginCommandTest(unittest.TestCase):
              patch("main.state.save") as mock_save, \
              patch("main.crontab.read_crontab", return_value=[]), \
              patch("main.crontab.write_crontab") as mock_write, \
-             patch("main.uoe_client.login", return_value="new-token"), \
              patch("main.AutobackupModule.get_logger"):
             result = CliRunner().invoke(cli.cli_group(), args)
             return result, {"save": mock_save, "write_crontab": mock_write}
 
     def test_requires_existing_setup(self):
-        result, _ = self._invoke(["relogin", "--password-file", PASSWORD_FILE], saved=None)
+        result, _ = self._invoke(["token", "--token-file", TOKEN_FILE], saved=None)
         self.assertNotEqual(result.exit_code, 0)
 
-    def test_updates_token_in_state_and_cron(self):
-        result, mocks = self._invoke(["relogin", "--password-file", PASSWORD_FILE])
+    def test_updates_token_in_state_and_cron_keeping_the_schedule(self):
+        result, mocks = self._invoke(["token", "--token-file", TOKEN_FILE])
         self.assertEqual(result.exit_code, 0, result.output)
-        saved_arg = mocks["save"].call_args.args[1]
-        self.assertEqual(saved_arg["token"], "new-token")
-        cron_lines = mocks["write_crontab"].call_args.args[0]
-        self.assertIn("new-token", cron_lines[-1])
+        self.assertEqual(mocks["save"].call_args.args[1]["token"], CENTRAL)
+        line = mocks["write_crontab"].call_args.args[0][-1]
+        self.assertTrue(line.startswith("25 2 * * * "))
+        self.assertIn(CENTRAL, line)
+        self.assertIn("https://uoe.interno.falevox.com.br/v1/upload", line)
+
+    def test_migrates_a_central_set_up_with_an_old_user_account(self):
+        result, mocks = self._invoke(["token", "--token-file", TOKEN_FILE], saved=self.OLD_STATE)
+        self.assertEqual(result.exit_code, 0, result.output)
+        saved = mocks["save"].call_args.args[1]
+        self.assertEqual(saved["token"], CENTRAL)
+        self.assertNotIn("username", saved)
+
+    def test_refuses_something_that_is_not_a_central_token(self):
+        result, mocks = self._invoke(["token", "--token-file", JWT_FILE])
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("uoe_svc_", result.output)
+        mocks["save"].assert_not_called()
 
     @patch("main.ask_password", return_value=None)
-    def test_escaping_the_password_prompt_aborts_cleanly(self, mock_password):
-        result, mocks = self._invoke(["relogin"], is_tty=True)
+    def test_escaping_the_token_prompt_aborts_cleanly(self, mock_password):
+        result, mocks = self._invoke(["token"], is_tty=True)
         self.assertEqual(result.exit_code, 0, result.output)
         mocks["save"].assert_not_called()
 
+    def test_relogin_still_works_as_an_alias(self):
+        # o marcador antigo da cron mandava usar `pvx autobackup relogin`
+        result, mocks = self._invoke(["relogin", "--token-file", TOKEN_FILE])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(mocks["save"].call_args.args[1]["token"], CENTRAL)
+
     @patch("main.widgets.pause")
     def test_pauses_when_interactive(self, mock_pause):
-        result, _ = self._invoke(["relogin", "--password-file", PASSWORD_FILE], is_tty=True)
+        result, _ = self._invoke(["token", "--token-file", TOKEN_FILE], is_tty=True)
         self.assertEqual(result.exit_code, 0, result.output)
         mock_pause.assert_called_once_with()
 
@@ -473,14 +488,9 @@ class RemoveCommandTest(unittest.TestCase):
              ), \
              patch("main.crontab.remove_managed_entry", return_value=([], True)) as mock_remove_entry, \
              patch("main.crontab.write_crontab") as mock_write, \
-             patch("main.uoe_client.delete_user") as mock_delete_user, \
-             patch("main.uoe_client.login", return_value="admintoken"), \
              patch("main.AutobackupModule.get_logger"):
             result = CliRunner().invoke(cli.cli_group(), args)
-            return result, {
-                "remove_state": mock_remove_state, "remove_entry": mock_remove_entry,
-                "write_crontab": mock_write, "delete_user": mock_delete_user,
-            }
+            return result, {"remove_state": mock_remove_state, "remove_entry": mock_remove_entry, "write_crontab": mock_write}
 
     def test_reports_nothing_to_remove(self):
         result, mocks = self._invoke(["remove", "--yes"], saved=None, managed=None)
@@ -488,50 +498,30 @@ class RemoveCommandTest(unittest.TestCase):
         mocks["remove_state"].assert_not_called()
 
     def test_yes_flag_skips_confirmation_and_removes(self):
-        result, mocks = self._invoke(["remove", "--yes"], saved={"username": "empresa"}, managed=self.MANAGED_LINE)
+        result, mocks = self._invoke(["remove", "--yes"], saved={"central": "empresa"}, managed=self.MANAGED_LINE)
         self.assertEqual(result.exit_code, 0, result.output)
         mocks["remove_entry"].assert_called_once()
         mocks["remove_state"].assert_called_once()
-        mocks["delete_user"].assert_not_called()
+
+    def test_points_to_the_panel_to_revoke_the_central(self):
+        # a central não alcança as rotas de admin do UOE: revogar/apagar é no painel
+        result, _ = self._invoke(["remove", "--yes"], saved={"central": "empresa"}, managed=self.MANAGED_LINE)
+        self.assertIn("painel", result.output)
 
     def test_declining_confirmation_removes_nothing(self):
         with patch("main.ask_confirm", return_value=False):
             result, mocks = self._invoke(
-                ["remove"], is_tty=True, saved={"username": "empresa"}, managed=self.MANAGED_LINE,
+                ["remove"], is_tty=True, saved={"central": "empresa"}, managed=self.MANAGED_LINE,
             )
         self.assertEqual(result.exit_code, 0, result.output)
         mocks["remove_state"].assert_not_called()
 
     def test_never_shows_the_full_token_when_confirming(self):
-        result, mocks = self._invoke(["remove", "--yes"], saved={"username": "empresa"}, managed=self.MANAGED_LINE)
+        result, _ = self._invoke(["remove", "--yes"], saved={"central": "empresa"}, managed=self.MANAGED_LINE)
         self.assertNotIn("abcdefgh1234", result.output)
-
-    def test_can_also_delete_the_remote_user_when_asked_interactively(self):
-        with patch("main.ask_confirm", side_effect=[True, True]):
-            result, mocks = self._invoke(
-                ["remove", "--admin-password-file", PASSWORD_FILE],
-                is_tty=True, saved={"username": "empresa"}, managed=self.MANAGED_LINE,
-            )
-        self.assertEqual(result.exit_code, 0, result.output)
-        mocks["delete_user"].assert_called_once_with("admintoken", "empresa")
-
-    def test_yes_alone_never_implies_deleting_the_remote_user(self):
-        result, mocks = self._invoke(["remove", "--yes"], saved={"username": "empresa"}, managed=self.MANAGED_LINE)
-        self.assertEqual(result.exit_code, 0, result.output)
-        mocks["delete_user"].assert_not_called()
-
-    def test_delete_remote_user_flag_works_headless(self):
-        result, mocks = self._invoke(
-            ["remove", "--yes", "--delete-remote-user", "--admin-password-file", PASSWORD_FILE],
-            saved={"username": "empresa"}, managed=self.MANAGED_LINE,
-        )
-        self.assertEqual(result.exit_code, 0, result.output)
-        mocks["delete_user"].assert_called_once_with("admintoken", "empresa")
 
     @patch("main.widgets.pause")
     def test_pauses_when_interactive_even_with_nothing_to_remove(self, mock_pause):
-        # o wrapper do comando pausa em qualquer retorno sem exceção -- inclusive
-        # o caminho "nada a remover", igual o padrão já usado em netinstall/qint.
         result, _ = self._invoke(["remove", "--yes"], is_tty=True, saved=None, managed=None)
         self.assertEqual(result.exit_code, 0, result.output)
         mock_pause.assert_called_once_with()
@@ -566,7 +556,7 @@ class CheckCommandTest(unittest.TestCase):
         self.assertEqual(mock_check_result.call_args.args[1], "warn")
 
     def test_fully_configured_is_a_success(self):
-        saved = {"username": "empresa", "root_path": "x", "script": "issabel", "cron_minute": "0", "cron_hour": "2"}
+        saved = {"central": "empresa", "root_path": "x", "script": "issabel", "cron_minute": "0", "cron_hour": "2"}
         with patch("main.widgets.check_result") as mock_check_result, \
              patch("main._is_interactive", return_value=False), \
              patch("main.state.load", return_value=saved), \
@@ -588,7 +578,7 @@ class CheckCommandTest(unittest.TestCase):
 
     def test_shows_state_and_redacts_the_token_in_the_cron_line(self):
         saved = {
-            "username": "empresa", "root_path": "clientes/1-2-empresa", "script": "issabel",
+            "central": "empresa", "root_path": "clientes/1-2-empresa", "script": "issabel",
             "cron_minute": "25", "cron_hour": "2",
         }
         result = self._invoke(saved=saved, managed=(1, "25 2 * * * bash issabel.sh --token abcdefgh1234"))
@@ -598,13 +588,13 @@ class CheckCommandTest(unittest.TestCase):
         self.assertNotIn("abcdefgh1234", result.output)
 
     def test_warns_when_managed_entry_is_missing_despite_saved_state(self):
-        saved = {"username": "empresa", "root_path": "x", "script": "issabel", "cron_minute": "0", "cron_hour": "2"}
+        saved = {"central": "empresa", "root_path": "x", "script": "issabel", "cron_minute": "0", "cron_hour": "2"}
         result = self._invoke(saved=saved, managed=None)
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertIn("não encontrada", result.output.lower())
 
     def test_missing_managed_entry_uses_warning_level(self):
-        saved = {"username": "empresa", "root_path": "x", "script": "issabel", "cron_minute": "0", "cron_hour": "2"}
+        saved = {"central": "empresa", "root_path": "x", "script": "issabel", "cron_minute": "0", "cron_hour": "2"}
         with patch("main.widgets.check_result") as mock_check_result, \
              patch("main._is_interactive", return_value=False), \
              patch("main.state.load", return_value=saved), \

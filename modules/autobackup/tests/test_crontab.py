@@ -143,3 +143,32 @@ class WriteCrontabTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LegacyUoeScheduleTest(unittest.TestCase):
+    # migração pro UOE novo: a central já tem um horário (às vezes combinado com o
+    # cliente) -- o setup reaproveita ele como padrão em vez de sortear outro.
+    def test_reads_minute_and_hour_of_the_old_uoe_upload_line(self):
+        lines = [
+            "28 * * * * /var/lib/asterisk/bin/issabelpbx-cron-scheduler.php",
+            "25 2 * * * bash /root/pbackup/scripts/issabel.sh --recordings -t http://uoe.interno.falevox.com.br/v1/upload:/ --token eyJ",
+        ]
+        self.assertEqual(crontab.legacy_uoe_schedule(lines), ("25", "2"))
+
+    def test_also_reads_the_managed_entry(self):
+        lines = [crontab.MARKER, "7 3 * * * pvx autobackup issabel-upload --upload-url http://uoe/v1/upload --token x"]
+        self.assertEqual(crontab.legacy_uoe_schedule(lines), ("7", "3"))
+
+    def test_none_without_an_upload_line_or_with_a_non_numeric_schedule(self):
+        self.assertIsNone(crontab.legacy_uoe_schedule(["0 1 * * * /opt/issabel-audit/audit.sh"]))
+        self.assertIsNone(crontab.legacy_uoe_schedule(["*/5 * * * * curl -F x http://uoe/v1/upload"]))
+        self.assertIsNone(crontab.legacy_uoe_schedule(["# 25 2 * * * comentado /v1/upload"]))
+
+
+class RenamedMarkerTest(unittest.TestCase):
+    def test_finds_entries_written_with_the_old_relogin_marker(self):
+        old = "# gerenciado pelo pvx autobackup -- não editar à mão, use `pvx autobackup relogin`"
+        lines = [old, "25 2 * * * pvx autobackup issabel-upload --token x"]
+        self.assertEqual(crontab.find_managed_entry(lines), (1, lines[1]))
+        updated = crontab.upsert_managed_entry(lines, "25 2 * * * novo")
+        self.assertEqual(updated, [crontab.MARKER, "25 2 * * * novo"])

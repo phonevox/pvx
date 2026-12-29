@@ -5,6 +5,9 @@ from unittest.mock import MagicMock, patch
 
 import uoe_client
 
+CENTRAL = "uoe_svc_" + "A" * 43
+KEY = "uoe_prv_" + "B" * 43
+
 
 def _response(payload):
     response = MagicMock()
@@ -13,71 +16,67 @@ def _response(payload):
     return response
 
 
-class LoginTest(unittest.TestCase):
-    @patch("uoe_client.urllib.request.urlopen")
-    def test_returns_the_token_on_success(self, mock_urlopen):
-        mock_urlopen.return_value = _response({"token": "abc123"})
-        self.assertEqual(uoe_client.login("root", "secret"), "abc123")
+class BaseUrlTest(unittest.TestCase):
+    def test_uses_https(self):
+        # o UOE redireciona http -> https, e o curl do pbackup não segue redirect de POST
+        self.assertEqual(uoe_client.BASE_URL, "https://uoe.interno.falevox.com.br/v1")
 
+
+class TokenShapeTest(unittest.TestCase):
+    def test_central_token(self):
+        self.assertTrue(uoe_client.is_central_token(CENTRAL))
+        self.assertFalse(uoe_client.is_central_token(KEY))
+        self.assertFalse(uoe_client.is_central_token("eyJhbGciOiJIUzI1NiJ9.eyJ1IjoiYSJ9.sig"))
+        self.assertFalse(uoe_client.is_central_token("uoe_svc_curto"))
+        self.assertFalse(uoe_client.is_central_token(None))
+
+    def test_provisioning_key(self):
+        self.assertTrue(uoe_client.is_provisioning_key(KEY))
+        self.assertFalse(uoe_client.is_provisioning_key(CENTRAL))
+        self.assertFalse(uoe_client.is_provisioning_key("uoe_prv_curto"))
+
+
+class ProvisionCentralTest(unittest.TestCase):
     @patch("uoe_client.urllib.request.urlopen")
-    def test_sends_username_and_password_as_json_body(self, mock_urlopen):
-        mock_urlopen.return_value = _response({"token": "abc123"})
-        uoe_client.login("root", "secret")
+    def test_sends_the_key_and_payload_and_returns_the_central_token(self, mock_urlopen):
+        mock_urlopen.return_value = _response({"token": CENTRAL, "account": {"name": "1-2-empresa"}})
+        result = uoe_client.provision_central(KEY, "1-2-empresa", "clientes/1-2-empresa")
         request = mock_urlopen.call_args.args[0]
-        self.assertEqual(json.loads(request.data), {"username": "root", "password": "secret"})
-        self.assertEqual(request.get_full_url(), "http://uoe.interno.falevox.com.br/v1/users/login")
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.get_full_url(), "https://uoe.interno.falevox.com.br/v1/provision/centrals")
+        self.assertEqual(request.get_header("Authorization"), f"Bearer {KEY}")
+        self.assertEqual(json.loads(request.data), {"name": "1-2-empresa", "root_path": "clientes/1-2-empresa"})
+        self.assertEqual(result["token"], CENTRAL)
 
     @patch("uoe_client.urllib.request.urlopen")
-    def test_raises_uoe_error_on_http_failure(self, mock_urlopen):
+    def test_raises_uoe_error_with_status_on_http_failure(self, mock_urlopen):
         mock_urlopen.side_effect = urllib.error.HTTPError(
-            "url", 401, "Unauthorized", {}, fp=MagicMock(read=lambda: b'{"error":"Invalid password"}')
+            "url", 409, "Conflict", {}, fp=MagicMock(read=lambda: b'{"error":"ja existe"}')
         )
         with self.assertRaises(uoe_client.UOEError) as ctx:
-            uoe_client.login("root", "wrong")
-        self.assertEqual(ctx.exception.status, 401)
-        self.assertIn("Invalid password", ctx.exception.body)
-
-
-class RegisterTest(unittest.TestCase):
-    @patch("uoe_client.urllib.request.urlopen")
-    def test_sends_the_bearer_token_and_payload(self, mock_urlopen):
-        mock_urlopen.return_value = _response({"username": "empresa", "role": "user"})
-        result = uoe_client.register("admintoken", "empresa", "senha-de-teste", "clientes/1-2-empresa")
-        request = mock_urlopen.call_args.args[0]
-        self.assertEqual(request.get_header("Authorization"), "Bearer admintoken")
-        self.assertEqual(json.loads(request.data), {
-            "username": "empresa", "password": "senha-de-teste", "role": "user",
-            "root_path": "clientes/1-2-empresa",
-        })
-        self.assertEqual(result, {"username": "empresa", "role": "user"})
+            uoe_client.provision_central(KEY, "1-2-empresa", "clientes/1-2-empresa")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertIn("ja existe", ctx.exception.body)
 
     @patch("uoe_client.urllib.request.urlopen")
-    def test_raises_uoe_error_on_failure(self, mock_urlopen):
-        mock_urlopen.side_effect = urllib.error.HTTPError(
-            "url", 500, "Internal Server Error", {}, fp=MagicMock(read=lambda: b"Internal Server Error")
-        )
+    def test_network_error_has_no_status(self, mock_urlopen):
+        mock_urlopen.side_effect = urllib.error.URLError("Name or service not known")
         with self.assertRaises(uoe_client.UOEError) as ctx:
-            uoe_client.register("admintoken", "empresa", "pw", "clientes/x")
-        self.assertEqual(ctx.exception.status, 500)
+            uoe_client.provision_central(KEY, "x", "y")
+        self.assertIsNone(ctx.exception.status)
 
 
-class DeleteUserTest(unittest.TestCase):
-    @patch("uoe_client.urllib.request.urlopen")
-    def test_sends_delete_with_the_bearer_token(self, mock_urlopen):
-        mock_urlopen.return_value = _response({"message": "User deleted successfully."})
-        uoe_client.delete_user("admintoken", "empresa")
-        request = mock_urlopen.call_args.args[0]
-        self.assertEqual(request.get_method(), "DELETE")
-        self.assertEqual(request.get_full_url(), "http://uoe.interno.falevox.com.br/v1/users/empresa")
-        self.assertEqual(request.get_header("Authorization"), "Bearer admintoken")
+class CentralNameTest(unittest.TestCase):
+    def test_last_segment_of_the_root_path_in_the_central_format(self):
+        self.assertEqual(uoe_client.central_name_from("clientes/1-2-empresa"), "1-2-empresa")
+        self.assertEqual(uoe_client.central_name_from("clientes/395-375-Clinica_Ad_Astra/"), "395-375-clinica-ad-astra")
+        self.assertEqual(uoe_client.central_name_from("internos/helpdesk"), "helpdesk")
 
-    @patch("uoe_client.urllib.request.urlopen")
-    def test_handles_an_empty_response_body(self, mock_urlopen):
-        response = MagicMock()
-        response.read.return_value = b""
-        response.__enter__.return_value = response
-        mock_urlopen.return_value = response
-        self.assertIsNone(uoe_client.delete_user("admintoken", "empresa"))
+    def test_valid_central_name(self):
+        self.assertTrue(uoe_client.is_valid_central_name("1-2-empresa"))
+        self.assertFalse(uoe_client.is_valid_central_name("Empresa"))
+        self.assertFalse(uoe_client.is_valid_central_name("a"))
+        self.assertFalse(uoe_client.is_valid_central_name("com_underline"))
 
 
 if __name__ == "__main__":
